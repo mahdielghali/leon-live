@@ -46,6 +46,7 @@
   #gasBtn { background:var(--ok); color:#002611; }
   #brakeBtn { background:#3a2326; color:#ffb3ad; }
   .pedals button.held { filter:brightness(1.35); transform:scale(.98); }
+  .check { display:flex; gap:8px; align-items:center; justify-content:center; color:var(--dim); font-size:13px; margin-top:6px; }
   #gear { text-align:center; color:var(--dim); font-size:13px; letter-spacing:1px; }
   #log { white-space:pre-wrap; font:11px ui-monospace, monospace; color:var(--dim); max-height:120px; overflow:auto; margin-top:8px; }
 </style>
@@ -86,6 +87,7 @@
       <button id="gasBtn">HOLD FOR GAS</button>
     </div>
     <div id="gear">Gear 1</div>
+    <label class="check"><input type="checkbox" id="realRate" checked> Real OBD rate (steppy data, like the adapter)</label>
   </div>
   <div class="row">
     <label for="profile">Engine</label>
@@ -160,9 +162,16 @@ function apply(d) {
   if (d["0B"]) live.boost = (d["0B"][0] - baro) / 100;
   if (d["04"]) live.load = d["04"][0] * 100 / 255;
   if (d["11"]) live.thr = d["11"][0] * 100 / 255;
+  if (d["0C"]) {
+    const t = performance.now();
+    if (lastRpmAt) { const g = (t - lastRpmAt) / 1000; if (g < 2) rpmGap = rpmGap * 0.8 + g * 0.2; }
+    lastRpmAt = t;
+    engine.setSmoothing(Math.min(0.35, Math.max(0.03, rpmGap * 0.8)));
+  }
   render(d);
   engine.update(live);
 }
+let lastRpmAt = 0, rpmGap = 0.25;
 
 function render(d) {
   if (d["0C"]) { const rpm = (d["0C"][0] * 256 + d["0C"][1]) / 4; show("rpm", rpm); meter("rpmbar", rpm / 6500); }
@@ -223,118 +232,195 @@ async function loop() {
   }
 }
 
-// ---------- Engine sound synthesizer (Web Audio) ----------
-// Firing frequency of a 4-stroke engine = rpm/60 * cylinders/2.
+// ---------- Engine sound synthesizer ----------
+// Physically-inspired: a crankshaft turns, each cylinder fires once every 2 revolutions,
+// every combustion pulse rings through two exhaust resonances, then a growl/tone stage.
+// On fuel cut (load 0) the pulses become soft mechanical thumps, which is what a real engine sounds like on overrun.
 const PROFILES = {
-  i4:    { cyl: 4, lump: 0.05, drive: 2.0, cutoffMul: 5, turbo: 1.0, pops: 1.0, sub: 0.25 },
-  v8:    { cyl: 8, lump: 0.55, drive: 3.5, cutoffMul: 3, turbo: 0.0, pops: 1.0, sub: 0.60 },
-  f6:    { cyl: 6, lump: 0.20, drive: 2.6, cutoffMul: 6, turbo: 0.6, pops: 0.6, sub: 0.35 },
-  rally: { cyl: 5, lump: 0.30, drive: 3.0, cutoffMul: 5, turbo: 1.4, pops: 2.0, sub: 0.40 },
+  i4:    { cyl: 4, gains: [1, .92, 1.06, .95],                       res: [118, 410], q: [5, 3], drive: 2.2, tone: 1.0, turbo: 1.0, pops: 0.7, bov: true },
+  v8:    { cyl: 8, gains: [1.3, .65, 1.1, .8, 1.35, .7, 1.05, .85],  res: [68, 240],  q: [6, 3], drive: 3.0, tone: 0.7, turbo: 0.0, pops: 1.0, bov: false },
+  f6:    { cyl: 6, gains: [1, .96, 1.04, .97, 1.03, .99],             res: [150, 620], q: [5, 4], drive: 2.6, tone: 1.4, turbo: 0.6, pops: 0.6, bov: false },
+  rally: { cyl: 5, gains: [1.15, .85, 1.05, .8, 1.0],                 res: [98, 470],  q: [6, 4], drive: 3.0, tone: 1.1, turbo: 1.4, pops: 1.6, bov: true },
 };
 
-const engine = (() => {
-  let ctx, n = {}, on = false, prof = PROFILES.i4, vol = 0.6;
-  let last = { rpm: 0, t: 0, thr: 0 }, slope = 0;
+const ENGINE_WORKLET = `
+class EngineProc extends AudioWorkletProcessor {
+  static get parameterDescriptors() {
+    return [
+      { name: "rpm",    defaultValue: 0,   automationRate: "k-rate" },
+      { name: "load",   defaultValue: 0,   automationRate: "k-rate" },
+      { name: "thr",    defaultValue: 0,   automationRate: "k-rate" },
+      { name: "smooth", defaultValue: 0.1, automationRate: "k-rate" },
+    ];
+  }
+  constructor() {
+    super();
+    this.p = { cyl: 4, gains: [1,1,1,1], res: [118, 410], q: [5, 3], drive: 2, tone: 1 };
+    this.port.onmessage = e => { this.p = e.data; this.nextCyl = 0; };
+    this.rpm = 0; this.load = 0; this.thr = 0;
+    this.crank = 0; this.nextCyl = 0; this.env = 0; this.envDecay = 0.99;
+    this.r1 = [0, 0]; this.r2 = [0, 0]; this.lp = [0, 0]; this.dc = 0; this.dcx = 0;
+  }
+  // TPT state-variable filter, returns [bandpass, lowpass]
+  svf(s, x, fc, q) {
+    const g = Math.tan(Math.PI * Math.min(fc, sampleRate * 0.45) / sampleRate), k = 1 / q;
+    const a1 = 1 / (1 + g * (g + k)), a2 = g * a1, a3 = g * a2;
+    const v3 = x - s[1], v1 = a1 * s[0] + a2 * v3, v2 = s[1] + a2 * s[0] + a3 * v3;
+    s[0] = 2 * v1 - s[0]; s[1] = 2 * v2 - s[1];
+    return [v1, v2];
+  }
+  process(_, outputs, P) {
+    const out = outputs[0][0], n = out.length, p = this.p;
+    const a = 1 - Math.exp(-1 / (sampleRate * Math.max(0.01, P.smooth[0])));
+    const aL = 1 - Math.exp(-1 / (sampleRate * 0.05));
+    for (let i = 0; i < n; i++) {
+      this.rpm  += (P.rpm[0]  - this.rpm)  * a;
+      this.load += (P.load[0] - this.load) * aL;
+      this.thr  += (P.thr[0]  - this.thr)  * aL;
+      const rpm = this.rpm, running = rpm > 200;
+      // crankshaft: one 4-stroke cycle = 2 revolutions, cylinders fire evenly through it
+      this.crank += rpm / 60 / sampleRate;
+      const cycle = this.crank % 2, slot = 2 / p.cyl;
+      if (running && cycle >= this.nextCyl * slot && cycle < this.nextCyl * slot + slot * 0.5) {
+        const c = this.nextCyl;
+        this.nextCyl = (this.nextCyl + 1) % p.cyl;
+        const combustion = this.load > 0.04;
+        // strong pulse when burning fuel, soft mechanical thump on fuel cut
+        const amp = combustion ? (0.25 + 0.75 * this.load) * p.gains[c] : 0.24 * (0.7 + 0.3 * p.gains[c]);
+        this.env = amp * (0.88 + Math.random() * 0.24);
+        // pulse length: a bit shorter than the gap to the next firing
+        const fire = rpm / 60 * p.cyl / 2;
+        const tau = Math.min(0.006, 0.45 / fire);
+        this.envDecay = Math.exp(-1 / (sampleRate * tau));
+      }
+      if (cycle < 0.0001 && this.nextCyl !== 0) this.nextCyl = 0;
+      const burst = this.env * (0.6 + 0.4 * (Math.random() * 2 - 1));
+      this.env *= this.envDecay;
+      // exhaust: two resonances, slightly pitched up with rpm (hotter, faster gas)
+      const up = 1 + rpm / 9000;
+      const [b1] = this.svf(this.r1, burst, p.res[0] * up, p.q[0]);
+      const [b2] = this.svf(this.r2, burst, p.res[1] * up, p.q[1]);
+      let x = b1 * 1.2 + b2 * 0.6 * p.tone + burst * 0.15;
+      // growl: harder combustion drives the exhaust into saturation
+      const drive = 1 + this.load * p.drive;
+      x = Math.tanh(x * drive * 1.6) / Math.tanh(drive * 1.6);
+      // muffler: brighter with throttle and rpm, dull on overrun
+      const fc = 350 + rpm * 0.35 + this.thr * 2200 + this.load * 900;
+      const [, l] = this.svf(this.lp, x, fc, 0.7);
+      // DC blocker
+      const y = l - this.dcx + 0.995 * this.dc; this.dcx = l; this.dc = y;
+      out[i] = running ? y * 0.9 : 0;
+    }
+    return true;
+  }
+}
+registerProcessor("engine-proc", EngineProc);
+`;
 
-  const curve = k => { const c = new Float32Array(1024); for (let i = 0; i < 1024; i++) c[i] = Math.tanh(k * (i / 512 - 1)); return c; };
+const engine = (() => {
+  let ctx, n = {}, on = false, prof = PROFILES.i4, vol = 0.6, smooth = 0.12;
+  let last = { thr: 0, boost: -0.7, rpm: 0 };
+
   function noiseBuf() {
     const b = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate), d = b.getChannelData(0);
     for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
     return b;
   }
-  function build() {
+
+  async function build() {
     ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const url = URL.createObjectURL(new Blob([ENGINE_WORKLET], { type: "application/javascript" }));
+    await ctx.audioWorklet.addModule(url);
+
     n.master = ctx.createGain(); n.master.gain.value = 0;
     const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -14; comp.ratio.value = 4;
     n.master.connect(comp); comp.connect(ctx.destination);
 
-    // engine core: firing order fundamental + harmonic + sub rumble
-    n.o1 = ctx.createOscillator(); n.o1.type = "sawtooth";
-    n.o2 = ctx.createOscillator(); n.o2.type = "square";
-    n.o3 = ctx.createOscillator(); n.o3.type = "triangle";
-    n.g1 = ctx.createGain(); n.g1.gain.value = 0.5;
-    n.g2 = ctx.createGain(); n.g2.gain.value = 0.18;
-    n.g3 = ctx.createGain(); n.g3.gain.value = 0.3;
-    n.o1.connect(n.g1); n.o2.connect(n.g2); n.o3.connect(n.g3);
-    // "lumpy" burble via amplitude modulation
-    n.am = ctx.createGain(); n.am.gain.value = 1;
-    n.lfo = ctx.createOscillator(); n.lfoDepth = ctx.createGain(); n.lfoDepth.gain.value = 0;
-    n.lfo.connect(n.lfoDepth); n.lfoDepth.connect(n.am.gain);
-    [n.g1, n.g2, n.g3].forEach(g => g.connect(n.am));
-    // growl: drive into a soft clipper, then a load-dependent low-pass
-    n.pre = ctx.createGain();
-    n.shaper = ctx.createWaveShaper(); n.shaper.curve = curve(1); n.shaper.oversample = "2x";
-    n.lp = ctx.createBiquadFilter(); n.lp.type = "lowpass"; n.lp.Q.value = 2;
-    n.eng = ctx.createGain(); n.eng.gain.value = 0;
-    n.am.connect(n.pre); n.pre.connect(n.shaper); n.shaper.connect(n.lp); n.lp.connect(n.eng); n.eng.connect(n.master);
+    n.eng = new AudioWorkletNode(ctx, "engine-proc", { numberOfOutputs: 1, outputChannelCount: [1] });
+    n.eng.port.postMessage(prof);
+    n.engGain = ctx.createGain(); n.engGain.gain.value = 0.9;
+    n.eng.connect(n.engGain); n.engGain.connect(n.master);
 
-    // turbo: band-passed rushing air + faint whistle, both follow boost
     n.noiseBuf = noiseBuf();
+    // intake + turbo air: band-passed noise, follows throttle and boost
     n.noise = ctx.createBufferSource(); n.noise.buffer = n.noiseBuf; n.noise.loop = true;
-    n.bp = ctx.createBiquadFilter(); n.bp.type = "bandpass"; n.bp.Q.value = 1.2;
-    n.turbo = ctx.createGain(); n.turbo.gain.value = 0;
-    n.noise.connect(n.bp); n.bp.connect(n.turbo); n.turbo.connect(n.master);
-    n.whistle = ctx.createOscillator(); n.whistle.type = "sine";
+    n.bp = ctx.createBiquadFilter(); n.bp.type = "bandpass"; n.bp.Q.value = 0.9; n.bp.frequency.value = 1500;
+    n.air = ctx.createGain(); n.air.gain.value = 0;
+    n.noise.connect(n.bp); n.bp.connect(n.air); n.air.connect(n.master);
+    // turbo whistle
+    n.whistle = ctx.createOscillator(); n.whistle.type = "sine"; n.whistle.frequency.value = 3000;
     n.wg = ctx.createGain(); n.wg.gain.value = 0;
     n.whistle.connect(n.wg); n.wg.connect(n.master);
-
-    n.popOut = ctx.createGain(); n.popOut.gain.value = 0.9; n.popOut.connect(n.master);
-    [n.o1, n.o2, n.o3, n.lfo, n.noise, n.whistle].forEach(o => o.start());
+    // one-shots (pops, blow-off valve)
+    n.fx = ctx.createGain(); n.fx.gain.value = 1; n.fx.connect(n.master);
+    n.noise.start(); n.whistle.start();
   }
 
-  // exhaust pop: very short, low-passed noise burst
-  function pop(at) {
+  // overrun crackle: a low thump + short crack
+  function pop(at, strength) {
     const s = ctx.createBufferSource(); s.buffer = n.noiseBuf;
-    const f = ctx.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = 900 + Math.random() * 1500;
+    const f = ctx.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = 700 + Math.random() * 1600; f.Q.value = 2;
     const g = ctx.createGain();
-    g.gain.setValueAtTime(0, at);
-    g.gain.linearRampToValueAtTime(0.8 + Math.random() * 0.6, at + 0.004);
-    g.gain.exponentialRampToValueAtTime(0.001, at + 0.05 + Math.random() * 0.06);
-    s.connect(f); f.connect(g); g.connect(n.popOut);
-    s.start(at, Math.random() * 1.5, 0.15);
+    const peak = (0.35 + Math.random() * 0.5) * strength, len = 0.03 + Math.random() * 0.05;
+    g.gain.setValueAtTime(0.0001, at);
+    g.gain.exponentialRampToValueAtTime(peak, at + 0.003);
+    g.gain.exponentialRampToValueAtTime(0.0001, at + len);
+    s.connect(f); f.connect(g); g.connect(n.fx);
+    s.start(at, Math.random() * 1.5, len + 0.02);
+  }
+
+  // blow-off valve: pressurised air dumped when you lift off boost ("pssshh")
+  function blowOff(at, boost) {
+    const s = ctx.createBufferSource(); s.buffer = n.noiseBuf;
+    const f = ctx.createBiquadFilter(); f.type = "bandpass"; f.Q.value = 1.4;
+    f.frequency.setValueAtTime(4200, at); f.frequency.exponentialRampToValueAtTime(1600, at + 0.4);
+    const g = ctx.createGain(), peak = Math.min(0.5, 0.15 + boost * 0.3);
+    g.gain.setValueAtTime(0.0001, at);
+    g.gain.exponentialRampToValueAtTime(peak, at + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.0001, at + 0.45);
+    s.connect(f); f.connect(g); g.connect(n.fx);
+    s.start(at, Math.random(), 0.5);
   }
 
   function update(v) {
-    if (!on) return;
-    const now = ctx.currentTime, tc = 0.09, t = performance.now() / 1000;
-    // OBD only gives a few samples per second: estimate where RPM is heading to hide the gaps
-    if (last.t) { const dt = t - last.t; if (dt > 0 && dt < 1) slope = 0.6 * slope + 0.4 * (v.rpm - last.rpm) / dt; }
-    if (prof.pops && last.thr > 35 && v.thr < 15 && v.rpm > 2500) {
-      const count = Math.round((2 + Math.random() * 4) * prof.pops);
-      for (let i = 0; i < count; i++) pop(now + 0.05 + i * (0.05 + Math.random() * 0.09));
+    if (!on || !n.eng) return;
+    const now = ctx.currentTime, P = n.eng.parameters;
+    P.get("rpm").setValueAtTime(v.rpm < 200 ? 0 : v.rpm, now);
+    P.get("load").setValueAtTime(Math.max(0, Math.min(1, v.load / 100)), now);
+    P.get("thr").setValueAtTime(Math.max(0, Math.min(1, v.thr / 100)), now);
+    P.get("smooth").setValueAtTime(smooth, now);
+
+    // lift-off events
+    if (last.thr > 35 && v.thr < 12) {
+      if (prof.bov && last.boost > 0.3) blowOff(now + 0.02, last.boost);
+      if (prof.pops && v.rpm > 2800) {
+        const count = Math.round((2 + Math.random() * 4) * prof.pops);
+        let t = now + 0.12;
+        for (let i = 0; i < count; i++) { t += 0.04 + Math.random() * 0.16; pop(t, prof.pops > 1 ? 1 : 0.8); }
+      }
     }
-    last = { rpm: v.rpm, t, thr: v.thr };
+    last = { thr: v.thr, boost: v.boost, rpm: v.rpm };
 
-    const rpm = v.rpm < 200 ? 0 : Math.max(600, Math.min(7000, v.rpm + slope * 0.12));
-    const f = Math.max(1, rpm / 60 * prof.cyl / 2);
-    const load = Math.max(0, Math.min(100, v.load)) / 100;
-    n.o1.frequency.setTargetAtTime(f, now, tc);
-    n.o2.frequency.setTargetAtTime(f * 2, now, tc);
-    n.o3.frequency.setTargetAtTime(f / 2, now, tc);
-    n.g3.gain.setTargetAtTime(prof.sub, now, tc);
-    n.lfo.frequency.setTargetAtTime(Math.max(0.5, f / 4), now, tc);
-    n.lfoDepth.gain.setTargetAtTime(prof.lump * (1 - load * 0.5), now, 0.2);
-    n.pre.gain.setTargetAtTime(1 + load * prof.drive, now, tc);
-    n.lp.frequency.setTargetAtTime(Math.min(8000, 250 + f * prof.cutoffMul + load * 1800), now, tc);
-    n.eng.gain.setTargetAtTime(rpm ? 0.18 + 0.5 * load + 0.15 * v.thr / 100 : 0, now, 0.15);
-
-    const b = Math.max(0, v.boost) * prof.turbo;
-    n.turbo.gain.setTargetAtTime(Math.min(0.35, b * 0.22) + (rpm ? 0.02 * load : 0), now, 0.15);
-    n.bp.frequency.setTargetAtTime(1200 + b * 2500, now, 0.2);
-    n.whistle.frequency.setTargetAtTime(2500 + b * 3500, now, 0.25);
-    n.wg.gain.setTargetAtTime(Math.min(0.05, b * 0.03), now, 0.25);
+    const b = Math.max(0, v.boost) * prof.turbo, t = v.thr / 100;
+    n.air.gain.setTargetAtTime(v.rpm > 200 ? 0.015 + 0.05 * t + Math.min(0.22, b * 0.16) : 0, now, 0.12);
+    n.bp.frequency.setTargetAtTime(900 + v.rpm * 0.25 + b * 2200, now, 0.2);
+    n.whistle.frequency.setTargetAtTime(2600 + b * 3600, now, 0.3);
+    n.wg.gain.setTargetAtTime(Math.min(0.035, b * 0.025), now, 0.3);
   }
 
   return {
     async toggle() {
-      if (!ctx) build();
+      if (!ctx) await build();
       on = !on;
       if (on) { await ctx.resume(); n.master.gain.setTargetAtTime(vol, ctx.currentTime, 0.1); update(live); }
       else n.master.gain.setTargetAtTime(0, ctx.currentTime, 0.05);
       return on;
     },
-    setProfile(k) { prof = PROFILES[k] || PROFILES.i4; update(live); },
+    setProfile(k) { prof = PROFILES[k] || PROFILES.i4; n.eng?.port.postMessage(prof); update(live); },
     setVolume(x) { vol = x; if (ctx && on) n.master.gain.setTargetAtTime(vol, ctx.currentTime, 0.05); },
+    // live OBD data arrives a few times a second: glide more; the demo runs at 30 fps: glide less
+    setSmoothing(s) { smooth = s; },
     update,
   };
 })();
@@ -373,9 +459,21 @@ function simStep(dt) {
   const speed = stopped ? 0 : Math.round(sim.rpm / 1000 * KMH_PER_1000[sim.gear]);
   const load = t > 0 ? 25 + t * 73 : (sim.rpm > 1200 ? 0 : 22);                      // 0% = fuel cut while coasting
   const raw = Math.round(sim.rpm * 4);
-  apply({ "0C": [raw >> 8, raw & 255], "0B": [Math.max(0, Math.round(baro + sim.boost * 100))],
-          "04": [Math.round(load * 2.55)], "11": [Math.round(sim.thr * 2.55)], "0D": [speed] });
+  sendDemo({ "0C": [raw >> 8, raw & 255], "0B": [Math.max(0, Math.round(baro + sim.boost * 100))],
+             "04": [Math.round(load * 2.55)], "11": [Math.round(sim.thr * 2.55)], "0D": [speed] }, dt);
   $("gear").textContent = stopped ? "Gear 1 · stopped" : `Gear ${sim.gear}`;
+}
+
+// With "Real OBD rate" on, the demo only delivers values the way the adapter does:
+// RPM + boost in one reply, load + throttle + speed in the next, each taking ~90-170 ms.
+let sendAcc = 0, nextGap = 0.12, half = 0;
+function sendDemo(d, dt) {
+  if (!$("realRate").checked) { apply(d); return; }
+  sendAcc += dt;
+  if (sendAcc < nextGap) return;
+  sendAcc = 0; nextGap = 0.09 + Math.random() * 0.08;
+  apply(half ? { "04": d["04"], "11": d["11"], "0D": d["0D"] } : { "0C": d["0C"], "0B": d["0B"] });
+  half ^= 1;
 }
 
 function toggleDemo() {
