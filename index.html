@@ -41,6 +41,12 @@
   .sound label { color:var(--dim); font-size:12px; text-transform:uppercase; letter-spacing:1px; flex:0 0 auto; }
   .sound select, .sound input[type=range] { width:100%; background:#222a33; color:var(--fg); border:0; border-radius:10px; padding:10px; font-size:15px; }
   button.on { background:var(--hot); color:#2a0300; }
+  .pedals { display:grid; grid-template-columns:1fr 2fr; gap:8px; margin:8px 0; touch-action:none; }
+  .pedals button { margin:0; padding:26px 10px; font-size:20px; letter-spacing:2px; -webkit-touch-callout:none; touch-action:none; }
+  #gasBtn { background:var(--ok); color:#002611; }
+  #brakeBtn { background:#3a2326; color:#ffb3ad; }
+  .pedals button.held { filter:brightness(1.35); transform:scale(.98); }
+  #gear { text-align:center; color:var(--dim); font-size:13px; letter-spacing:1px; }
   #log { white-space:pre-wrap; font:11px ui-monospace, monospace; color:var(--dim); max-height:120px; overflow:auto; margin-top:8px; }
 </style>
 </head>
@@ -73,6 +79,13 @@
   <div class="row">
     <button id="soundBtn" class="secondary">🔊 Engine sound: off</button>
     <button id="demoBtn" class="secondary">Demo</button>
+  </div>
+  <div id="demoPanel" hidden>
+    <div class="pedals">
+      <button id="brakeBtn">BRAKE</button>
+      <button id="gasBtn">HOLD FOR GAS</button>
+    </div>
+    <div id="gear">Gear 1</div>
   </div>
   <div class="row">
     <label for="profile">Engine</label>
@@ -326,31 +339,71 @@ const engine = (() => {
   };
 })();
 
-// ---------- Demo: a simulated launch so you can try it without the car ----------
-let demoTimer = null;
+// ---------- Demo: a small driving simulator (hold GAS / BRAKE) ----------
+// Feeds the same OBD-style values the car would, so gauges and sound behave as on the road.
+const KMH_PER_1000 = [0, 8, 14, 21, 28, 35];   // km/h per 1000 rpm in gears 1..5 (rough MQB 6-speed-ish)
+const IDLE = 780, REDLINE = 6300;
+let demoTimer = null, gasHeld = false, brakeHeld = false;
+const sim = { rpm: IDLE, boost: -0.7, thr: 0, gear: 1, cutUntil: 0 };
+
+function simStep(dt) {
+  const now = performance.now();
+  const cut = now < sim.cutUntil;                         // throttle cut during a gear change
+  // pedal: press ramps in, release snaps shut (that's what makes the pops)
+  if (gasHeld && !cut) sim.thr = Math.min(100, sim.thr + dt * 400); else sim.thr = 0;
+
+  const t = sim.thr / 100;
+  // turbo needs exhaust flow: boost target grows with throttle AND rpm, and spools up slower than it drops
+  const target = t > 0 ? -0.7 + t * 0.7 + t * Math.max(0, Math.min(1, (sim.rpm - 1400) / 1800)) * 1.3 : -0.75;
+  sim.boost += (target - sim.boost) * Math.min(1, dt * (target > sim.boost ? 2.2 : 7));
+
+  let drpm;
+  if (t > 0) drpm = (700 + t * 1400 + Math.max(0, sim.boost) * 2600) / sim.gear;   // accelerate
+  else if (brakeHeld) drpm = -2600 / Math.sqrt(sim.gear);                            // braking
+  else drpm = -650 / Math.sqrt(sim.gear);                                            // coasting
+  sim.rpm += drpm * dt;
+
+  // gearbox
+  if (sim.rpm > REDLINE && sim.gear < 5) { sim.gear++; sim.rpm *= KMH_PER_1000[sim.gear - 1] / KMH_PER_1000[sim.gear]; sim.cutUntil = now + 140; }
+  if (sim.rpm > REDLINE) sim.rpm = REDLINE - Math.random() * 120;                    // limiter in top gear
+  if (t === 0 && sim.rpm < 1500 && sim.gear > 1) { sim.gear--; sim.rpm *= KMH_PER_1000[sim.gear + 1] / KMH_PER_1000[sim.gear]; }
+  if (sim.rpm < IDLE) { sim.rpm = IDLE + Math.sin(now / 90) * 12; if (sim.gear > 1) sim.gear = 1; }
+
+  const stopped = sim.gear === 1 && sim.rpm < IDLE + 30 && t === 0;
+  const speed = stopped ? 0 : Math.round(sim.rpm / 1000 * KMH_PER_1000[sim.gear]);
+  const load = t > 0 ? 25 + t * 73 : (sim.rpm > 1200 ? 0 : 22);                      // 0% = fuel cut while coasting
+  const raw = Math.round(sim.rpm * 4);
+  apply({ "0C": [raw >> 8, raw & 255], "0B": [Math.max(0, Math.round(baro + sim.boost * 100))],
+          "04": [Math.round(load * 2.55)], "11": [Math.round(sim.thr * 2.55)], "0D": [speed] });
+  $("gear").textContent = stopped ? "Gear 1 · stopped" : `Gear ${sim.gear}`;
+}
+
 function toggleDemo() {
   if (demoTimer) {
-    clearInterval(demoTimer); demoTimer = null;
-    $("demoBtn").textContent = "Demo"; setStatus(running ? "live" : "disconnected");
+    clearInterval(demoTimer); demoTimer = null; gasHeld = brakeHeld = false;
+    $("demoBtn").textContent = "Demo"; $("demoPanel").hidden = true;
+    setStatus(running ? "live" : "disconnected");
     return;
   }
-  $("demoBtn").textContent = "Stop demo"; setStatus("demo");
-  const t0 = performance.now();
+  $("demoBtn").textContent = "Stop demo"; $("demoPanel").hidden = false; setStatus("demo");
+  Object.assign(sim, { rpm: IDLE, boost: -0.7, thr: 0, gear: 1, cutUntil: 0 });
+  let last = performance.now();
   demoTimer = setInterval(() => {
-    if (running) return; // real car data wins
-    const t = ((performance.now() - t0) / 1000) % 14;
-    let rpm, thr, load, boost;
-    if (t < 3)        { rpm = 780 + Math.sin(t * 9) * 15; thr = 0; load = 22; boost = -0.68; }      // idle
-    else if (t < 4)   { const k = t - 3; rpm = 780 + k * 900; thr = 20 + 60 * k; load = 20 + 60 * k; boost = -0.6 + 0.5 * k; } // tip-in, turbo spooling
-    else if (t < 8)   { const k = (t - 4) / 4; rpm = 1700 + k * 4300; thr = 95; load = 96; boost = Math.min(1.25, -0.1 + k * 4); } // full pull
-    else if (t < 8.6) { rpm = 6000 - (t - 8) * 1500; thr = 5; load = 0; boost = 0.2; }            // lift off: pops
-    else if (t < 10)  { rpm = 5100 - (t - 8.6) * 2300; thr = 0; load = 0; boost = -0.75; }        // coasting, fuel cut
-    else              { rpm = Math.max(780, 1880 - (t - 10) * 500); thr = 0; load = 20; boost = -0.7; } // back to idle
-    const raw = Math.round(rpm * 4);
-    apply({ "0C": [raw >> 8, raw & 255], "0B": [Math.max(0, Math.round(baro + boost * 100))],
-            "04": [Math.round(load * 2.55)], "11": [Math.round(thr * 2.55)] });
+    const now = performance.now(), dt = Math.min(0.1, (now - last) / 1000); last = now;
+    if (!running) simStep(dt);        // real car data wins
   }, 1000 / 30);
 }
+
+function holdButton(id, set) {
+  const el = $(id);
+  const down = e => { e.preventDefault(); set(true); el.classList.add("held"); };
+  const up = () => { set(false); el.classList.remove("held"); };
+  el.addEventListener("pointerdown", down);
+  ["pointerup", "pointerleave", "pointercancel"].forEach(ev => el.addEventListener(ev, up));
+  el.addEventListener("contextmenu", e => e.preventDefault());
+}
+holdButton("gasBtn", v => gasHeld = v);
+holdButton("brakeBtn", v => brakeHeld = v);
 
 $("soundBtn").onclick = async () => {
   const on = await engine.toggle();
