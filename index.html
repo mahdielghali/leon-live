@@ -70,7 +70,7 @@
 <div class="grid">
   <div class="tile"><div class="label">RPM</div><div><span class="val" id="rpm">--</span></div><div class="meter"><div id="rpmbar"></div></div></div>
   <div class="tile"><div class="label">Load</div><div><span class="val" id="load">--</span><span class="unit">%</span></div><div class="meter"><div id="loadbar"></div></div></div>
-  <div class="tile"><div class="label">Throttle</div><div><span class="val" id="thr">--</span><span class="unit">%</span></div><div class="meter"><div id="thrbar"></div></div></div>
+  <div class="tile"><div class="label">Pedal</div><div><span class="val" id="thr">--</span><span class="unit">%</span></div><div class="meter"><div id="thrbar"></div></div></div>
   <div class="tile"><div class="label">Speed</div><div><span class="val" id="spd">--</span><span class="unit">km/h</span></div></div>
   <div class="tile"><div class="label">Coolant</div><div><span class="val" id="cool">--</span><span class="unit">°C</span></div></div>
   <div class="tile"><div class="label">Battery</div><div><span class="val" id="volt">--</span><span class="unit">V</span></div></div>
@@ -110,7 +110,7 @@
 <script>
 const SERVICE = 0xfff0, NOTIFY = 0xfff1, WRITE = 0xfff2;
 // bytes per PID in a mode-01 reply
-const PID_LEN = { "0C":2, "0B":1, "04":1, "11":1, "05":1, "0D":1, "33":1 };
+const PID_LEN = { "0C":2, "0B":1, "04":1, "11":1, "05":1, "0D":1, "33":1, "49":1 };
 
 const $ = id => document.getElementById(id);
 const log = m => { const l = $("log"); l.textContent = (m + "\n" + l.textContent).slice(0, 2000); };
@@ -155,23 +155,27 @@ function parse(resp) {
 function show(id, v, digits = 0) { $(id).textContent = v.toFixed(digits); }
 function meter(id, frac) { $(id).style.width = Math.max(0, Math.min(1, frac)) * 100 + "%"; }
 
-const live = { rpm: 0, load: 0, boost: -0.7, thr: 0 };
+const live = { rpm: 0, load: 0, boost: -0.7, thr: 0, pedal: 0, speed: 0, hasPedal: false };
+
+// Accelerator pedal (PID 49) reports sensor %, e.g. ~15% at rest and ~78% floored.
+// Learn the real range so the app sees 0-100%.
+const cal = { pedal: { min: 100, max: 0 }, thr: { min: 100, max: 0 } };
+function normalise(c, raw) {
+  const v = raw * 100 / 255;
+  c.min = Math.min(c.min, v); c.max = Math.max(c.max, v, c.min + 55);
+  return Math.max(0, Math.min(100, (v - c.min) / (c.max - c.min) * 100));
+}
 
 function apply(d) {
-  if (d["0C"]) live.rpm = (d["0C"][0] * 256 + d["0C"][1]) / 4;
+  if (d["0D"]) live.speed = d["0D"][0];
   if (d["0B"]) live.boost = (d["0B"][0] - baro) / 100;
   if (d["04"]) live.load = d["04"][0] * 100 / 255;
-  if (d["11"]) live.thr = d["11"][0] * 100 / 255;
-  if (d["0C"]) {
-    const t = performance.now();
-    if (lastRpmAt) { const g = (t - lastRpmAt) / 1000; if (g < 2) rpmGap = rpmGap * 0.8 + g * 0.2; }
-    lastRpmAt = t;
-    engine.setSmoothing(Math.min(0.35, Math.max(0.03, rpmGap * 0.8)));
-  }
+  if (d["49"]) { live.pedal = normalise(cal.pedal, d["49"][0]); live.hasPedal = true; }
+  if (d["11"]) { live.thr = d["11"][0] * 100 / 255; if (!live.hasPedal) live.pedal = normalise(cal.thr, d["11"][0]); }
+  if (d["0C"]) { live.rpm = (d["0C"][0] * 256 + d["0C"][1]) / 4; predictor.measure(live.rpm, live.speed, live.pedal / 100); }
   render(d);
   engine.update(live);
 }
-let lastRpmAt = 0, rpmGap = 0.25;
 
 function render(d) {
   if (d["0C"]) { const rpm = (d["0C"][0] * 256 + d["0C"][1]) / 4; show("rpm", rpm); meter("rpmbar", rpm / 6500); }
@@ -185,7 +189,7 @@ function render(d) {
     else { const w = Math.min(-b / 0.8, 1) * 40; bar.style.left = (40 - w) + "%"; bar.style.width = w + "%"; bar.style.background = "var(--dim)"; }
   }
   if (d["04"]) { const l = d["04"][0] * 100 / 255; show("load", l); meter("loadbar", l / 100); }
-  if (d["11"]) { const t = d["11"][0] * 100 / 255; show("thr", t); meter("thrbar", t / 100); }
+  if (d["49"] || d["11"]) { show("thr", live.pedal); meter("thrbar", live.pedal / 100); }
   if (d["05"]) show("cool", d["05"][0] - 40);
   if (d["0D"]) show("spd", d["0D"][0]);
 }
@@ -221,16 +225,74 @@ async function loop() {
   running = true;
   let n = 0, frames = 0, t0 = performance.now();
   while (running) {
-    // Single-frame multi-PID requests; trailing "1" = return after first reply (no timeout wait)
-    apply(parse(await cmd("010C0B1", 1000)));        // RPM + manifold pressure (boost)
-    apply(parse(await cmd("0104111", 1000)));        // load + throttle
-    if (n % 10 === 0) apply(parse(await cmd("01050D1", 1000)));  // coolant + speed (slow)
+    // Single-frame multi-PID requests; trailing "1" = return after first reply (no timeout wait).
+    // RPM + pedal go every other request: they drive the sound. The rest fill in between.
+    apply(parse(await cmd("010C491", 1000)));                         // RPM + accelerator pedal
+    apply(parse(await cmd(n % 2 ? "01050D1" : "010B04111", 1000)));   // boost + load + throttle | coolant + speed
     if (n % 50 === 0) { const v = (await cmd("ATRV", 1000)).match(/[\d.]+/); if (v) $("volt").textContent = v[0]; }
     n++; frames++;
     const dt = performance.now() - t0;
     if (dt > 2000) { $("rate").textContent = (frames * 1000 / dt).toFixed(1) + " updates/s"; frames = 0; t0 = performance.now(); }
   }
 }
+
+// ---------- RPM predictor: the pedal leads, real OBD RPM corrects ----------
+// OBD gives RPM only a few times a second. Between readings we integrate how fast the revs
+// should be moving for this pedal position and gear, then pull the estimate back to each real
+// reading. The response gain is learned from how the real car actually reacts.
+const predictor = (() => {
+  // est: RPM we play; slope: real rev rate seen between the last two readings (rpm/s)
+  // trust: how much to follow that real slope (drops to 0 when the pedal moves, because the slope is now stale)
+  const s = { est: 0, slope: 0, trust: 0, gainUp: 1, gainDown: 1, ratio: 0,
+              meas: null, measAt: 0, pedalAtMeas: 0, predSince: 0 };
+  // model rev rate in rpm/s; ratio = km/h per 1000 rpm (0 = unknown / stopped)
+  function model(rpm, pedal, boost, ratio) {
+    const g = ratio ? Math.max(0.6, ratio / 8) : 1;                     // ~gear number, assume 1st if unknown
+    if (pedal > 0.03) return (700 + 1400 * pedal + Math.max(0, boost) * 2600) / g;
+    if (rpm < 900) return (800 - rpm) * 3;                              // idle control
+    return -650 / Math.sqrt(g);                                         // coasting
+  }
+  return {
+    get rpm() { return s.est; },
+    get gain() { return (s.gainUp + s.gainDown) / 2; },
+    step(dt, pedal, boost) {
+      if (s.meas === null || s.meas < 200) return (s.est = s.meas || 0);
+      // pedal moved since the last reading -> the measured slope no longer applies
+      if (Math.abs(pedal - s.pedalAtMeas) > 0.08) s.trust = 0;
+      let m = model(s.est, pedal, boost, s.ratio);
+      m *= m >= 0 ? s.gainUp : s.gainDown;
+      // never keep revving up with the foot off, never fall with the foot down hard
+      let slope = s.slope;
+      if (pedal < 0.03 && slope > 0) slope = 0;
+      if (pedal > 0.5 && slope < 0) slope = 0;
+      const r = s.trust * slope + (1 - s.trust) * m;
+      s.est = Math.max(650, Math.min(7000, s.est + r * dt));
+      s.predSince += m * dt / (m >= 0 ? s.gainUp : s.gainDown);   // un-scaled model, for learning
+      return s.est;
+    },
+    measure(rpm, speed, pedal) {
+      const t = performance.now();
+      if (rpm < 200 || s.meas === null || s.meas < 200) {
+        Object.assign(s, { est: rpm, meas: rpm, measAt: t, slope: 0, trust: 0, predSince: 0, pedalAtMeas: pedal });
+        return;
+      }
+      const dt = (t - s.measAt) / 1000, real = rpm - s.meas;
+      if (dt > 0 && dt < 1) {
+        // learn how strongly this car responds, separately for revving up and slowing down
+        if (Math.abs(s.predSince) > 100 && Math.sign(s.predSince) === Math.sign(real)) {
+          const want = Math.max(0.3, Math.min(3, real / s.predSince));
+          if (real > 0) s.gainUp += (want - s.gainUp) * 0.15; else s.gainDown += (want - s.gainDown) * 0.15;
+        }
+        s.slope = real / dt;
+        s.trust = Math.abs(pedal - s.pedalAtMeas) > 0.08 ? 0.3 : 0.8;  // steady foot -> believe the real slope
+      }
+      s.est += (rpm - s.est) * 0.8;
+      Object.assign(s, { meas: rpm, measAt: t, predSince: 0, pedalAtMeas: pedal });
+      const r = speed > 5 ? speed * 1000 / rpm : 0;
+      s.ratio = r > 3 && r < 60 ? r : 0;
+    },
+  };
+})();
 
 // ---------- Engine sound synthesizer ----------
 // Physically-inspired: a crankshaft turns, each cylinder fires once every 2 revolutions,
@@ -318,8 +380,8 @@ registerProcessor("engine-proc", EngineProc);
 `;
 
 const engine = (() => {
-  let ctx, n = {}, on = false, prof = PROFILES.i4, vol = 0.6, smooth = 0.12;
-  let last = { thr: 0, boost: -0.7, rpm: 0 };
+  let ctx, n = {}, on = false, prof = PROFILES.i4, vol = 0.6;
+  let last = { pedal: 0, boost: -0.7 }, ticker = null, lastTick = 0;
 
   function noiseBuf() {
     const b = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate), d = b.getChannelData(0);
@@ -383,16 +445,27 @@ const engine = (() => {
     s.start(at, Math.random(), 0.5);
   }
 
+  // ~60 times a second: predicted RPM for pitch, pedal for everything the foot changes instantly
+  function tick() {
+    const t = performance.now(), dt = Math.min(0.1, (t - lastTick) / 1000); lastTick = t;
+    const rpm = predictor.step(dt, live.pedal / 100, live.boost);
+    const p = live.pedal / 100;
+    // fuel cut the moment you lift (the ECU does this instantly); otherwise lean on the pedal,
+    // because the measured load is a few hundred ms old
+    const load = p < 0.02 ? (rpm > 1100 ? 0 : 0.2) : Math.max(0.2, 0.6 * (0.2 + 0.78 * p) + 0.4 * live.load / 100);
+    const now = ctx.currentTime, P = n.eng.parameters;
+    P.get("rpm").setValueAtTime(rpm < 200 ? 0 : rpm, now);
+    P.get("load").setValueAtTime(load, now);
+    P.get("thr").setValueAtTime(p, now);
+    P.get("smooth").setValueAtTime(0.05, now);
+  }
+
   function update(v) {
     if (!on || !n.eng) return;
-    const now = ctx.currentTime, P = n.eng.parameters;
-    P.get("rpm").setValueAtTime(v.rpm < 200 ? 0 : v.rpm, now);
-    P.get("load").setValueAtTime(Math.max(0, Math.min(1, v.load / 100)), now);
-    P.get("thr").setValueAtTime(Math.max(0, Math.min(1, v.thr / 100)), now);
-    P.get("smooth").setValueAtTime(smooth, now);
+    const now = ctx.currentTime;
 
-    // lift-off events
-    if (last.thr > 35 && v.thr < 12) {
+    // lift-off events (pedal snaps shut)
+    if (last.pedal > 35 && v.pedal < 12) {
       if (prof.bov && last.boost > 0.3) blowOff(now + 0.02, last.boost);
       if (prof.pops && v.rpm > 2800) {
         const count = Math.round((2 + Math.random() * 4) * prof.pops);
@@ -400,9 +473,9 @@ const engine = (() => {
         for (let i = 0; i < count; i++) { t += 0.04 + Math.random() * 0.16; pop(t, prof.pops > 1 ? 1 : 0.8); }
       }
     }
-    last = { thr: v.thr, boost: v.boost, rpm: v.rpm };
+    last = { pedal: v.pedal, boost: v.boost };
 
-    const b = Math.max(0, v.boost) * prof.turbo, t = v.thr / 100;
+    const b = Math.max(0, v.boost) * prof.turbo, t = v.pedal / 100;
     n.air.gain.setTargetAtTime(v.rpm > 200 ? 0.015 + 0.05 * t + Math.min(0.22, b * 0.16) : 0, now, 0.12);
     n.bp.frequency.setTargetAtTime(900 + v.rpm * 0.25 + b * 2200, now, 0.2);
     n.whistle.frequency.setTargetAtTime(2600 + b * 3600, now, 0.3);
@@ -413,14 +486,14 @@ const engine = (() => {
     async toggle() {
       if (!ctx) await build();
       on = !on;
-      if (on) { await ctx.resume(); n.master.gain.setTargetAtTime(vol, ctx.currentTime, 0.1); update(live); }
-      else n.master.gain.setTargetAtTime(0, ctx.currentTime, 0.05);
+      if (on) {
+        await ctx.resume(); n.master.gain.setTargetAtTime(vol, ctx.currentTime, 0.1); update(live);
+        lastTick = performance.now(); ticker = setInterval(tick, 16);
+      } else { n.master.gain.setTargetAtTime(0, ctx.currentTime, 0.05); clearInterval(ticker); }
       return on;
     },
     setProfile(k) { prof = PROFILES[k] || PROFILES.i4; n.eng?.port.postMessage(prof); update(live); },
     setVolume(x) { vol = x; if (ctx && on) n.master.gain.setTargetAtTime(vol, ctx.currentTime, 0.05); },
-    // live OBD data arrives a few times a second: glide more; the demo runs at 30 fps: glide less
-    setSmoothing(s) { smooth = s; },
     update,
   };
 })();
@@ -460,20 +533,24 @@ function simStep(dt) {
   const load = t > 0 ? 25 + t * 73 : (sim.rpm > 1200 ? 0 : 22);                      // 0% = fuel cut while coasting
   const raw = Math.round(sim.rpm * 4);
   sendDemo({ "0C": [raw >> 8, raw & 255], "0B": [Math.max(0, Math.round(baro + sim.boost * 100))],
-             "04": [Math.round(load * 2.55)], "11": [Math.round(sim.thr * 2.55)], "0D": [speed] }, dt);
+             "04": [Math.round(load * 2.55)], "11": [Math.round((14 + sim.thr * 0.7) * 2.55)],
+             "49": [Math.round((15 + sim.thr * 0.62) * 2.55)], "0D": [speed] }, dt);
   $("gear").textContent = stopped ? "Gear 1 · stopped" : `Gear ${sim.gear}`;
 }
 
 // With "Real OBD rate" on, the demo only delivers values the way the adapter does:
-// RPM + boost in one reply, load + throttle + speed in the next, each taking ~90-170 ms.
+// one reply every ~90-170 ms, alternating RPM+pedal with the other values.
 let sendAcc = 0, nextGap = 0.12, half = 0;
 function sendDemo(d, dt) {
   if (!$("realRate").checked) { apply(d); return; }
   sendAcc += dt;
   if (sendAcc < nextGap) return;
   sendAcc = 0; nextGap = 0.09 + Math.random() * 0.08;
-  apply(half ? { "04": d["04"], "11": d["11"], "0D": d["0D"] } : { "0C": d["0C"], "0B": d["0B"] });
-  half ^= 1;
+  // same order as the real loop: RPM+pedal, boost+load+throttle, RPM+pedal, coolant+speed
+  const packets = [{ "0C": d["0C"], "49": d["49"] }, { "0B": d["0B"], "04": d["04"], "11": d["11"] },
+                   { "0C": d["0C"], "49": d["49"] }, { "0D": d["0D"] }];
+  apply(packets[half]);
+  half = (half + 1) % 4;
 }
 
 function toggleDemo() {
