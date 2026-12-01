@@ -159,19 +159,31 @@ const live = { rpm: 0, load: 0, boost: -0.7, thr: 0, pedal: 0, speed: 0, hasPeda
 
 // Accelerator pedal (PID 49) reports sensor %, e.g. ~15% at rest and ~78% floored.
 // Learn the real range so the app sees 0-100%.
+// Calibrate once with ignition ON and engine OFF: press the pedal fully, no revs involved.
+// The learned range is remembered on this phone.
 const cal = { pedal: { min: 100, max: 0 }, thr: { min: 100, max: 0 } };
+try { Object.assign(cal, JSON.parse(localStorage.getItem("leon-cal")) || {}); } catch {}
+const demoCal = { pedal: { min: 100, max: 0 }, thr: { min: 100, max: 0 } };
+let calSaveAt = 0;
 function normalise(c, raw) {
   const v = raw * 100 / 255;
-  c.min = Math.min(c.min, v); c.max = Math.max(c.max, v, c.min + 55);
-  return Math.max(0, Math.min(100, (v - c.min) / (c.max - c.min) * 100));
+  if (v < c.min || v > c.max) {
+    c.min = Math.min(c.min, v); c.max = Math.max(c.max, v);
+    const t = performance.now();
+    if (c !== demoCal.pedal && c !== demoCal.thr && t - calSaveAt > 2000) { calSaveAt = t; try { localStorage.setItem("leon-cal", JSON.stringify(cal)); } catch {} }
+  }
+  const max = Math.max(c.max, c.min + 55);   // until a full press is seen, assume a typical range
+  return Math.max(0, Math.min(100, (v - c.min) / (max - c.min) * 100));
 }
 
 function apply(d) {
   if (d["0D"]) live.speed = d["0D"][0];
   if (d["0B"]) live.boost = (d["0B"][0] - baro) / 100;
   if (d["04"]) live.load = d["04"][0] * 100 / 255;
-  if (d["49"]) { live.pedal = normalise(cal.pedal, d["49"][0]); live.hasPedal = true; }
-  if (d["11"]) { live.thr = d["11"][0] * 100 / 255; if (!live.hasPedal) live.pedal = normalise(cal.thr, d["11"][0]); }
+  // the demo uses its own calibration so it never overwrites the real car's
+  const c = demoTimer && !running ? demoCal : cal;
+  if (d["49"]) { live.pedal = normalise(c.pedal, d["49"][0]); live.hasPedal = true; }
+  if (d["11"]) { live.thr = d["11"][0] * 100 / 255; if (!live.hasPedal) live.pedal = normalise(c.thr, d["11"][0]); }
   if (d["0C"]) { live.rpm = (d["0C"][0] * 256 + d["0C"][1]) / 4; predictor.measure(live.rpm, live.speed, live.pedal / 100); }
   render(d);
   engine.update(live);
