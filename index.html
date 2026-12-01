@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0d10">
+<title>León Live</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg">
+<link rel="apple-touch-icon" href="icon.svg">
+<style>
+  :root { --bg:#0b0d10; --card:#151a20; --fg:#e8edf2; --dim:#8a96a3; --acc:#4fb3ff; --hot:#ff5a4f; --ok:#3ddc84; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.3 system-ui, sans-serif;
+         padding:env(safe-area-inset-top) 12px 12px; -webkit-user-select:none; user-select:none; }
+  header { display:flex; align-items:center; justify-content:space-between; padding:12px 2px; }
+  h1 { font-size:18px; margin:0; letter-spacing:.5px; }
+  #status { font-size:13px; color:var(--dim); }
+  button { background:var(--acc); color:#001b2e; border:0; border-radius:12px; padding:14px 18px;
+           font-size:16px; font-weight:700; width:100%; margin:6px 0; }
+  button.secondary { background:var(--card); color:var(--fg); }
+  .boost { background:var(--card); border-radius:16px; padding:16px; margin:8px 0; }
+  .boost .label { color:var(--dim); font-size:13px; text-transform:uppercase; letter-spacing:1px; }
+  .boost .val { font-size:64px; font-weight:800; font-variant-numeric:tabular-nums; }
+  .boost .unit { font-size:20px; color:var(--dim); margin-left:4px; }
+  .bar { height:14px; border-radius:7px; background:#222a33; overflow:hidden; position:relative; margin-top:8px; }
+  .bar > div { position:absolute; top:0; bottom:0; left:40%; width:0; background:var(--acc); transition:width .08s, left .08s; }
+  .bar .zero { position:absolute; left:40%; top:-3px; bottom:-3px; width:2px; background:var(--dim); }
+  .peak { color:var(--dim); font-size:14px; margin-top:6px; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .tile { background:var(--card); border-radius:14px; padding:12px; }
+  .tile .label { color:var(--dim); font-size:12px; text-transform:uppercase; letter-spacing:1px; }
+  .tile .val { font-size:34px; font-weight:750; font-variant-numeric:tabular-nums; }
+  .tile .unit { font-size:14px; color:var(--dim); margin-left:3px; }
+  .meter { height:6px; border-radius:3px; background:#222a33; margin-top:6px; overflow:hidden; }
+  .meter > div { height:100%; width:0; background:var(--acc); transition:width .08s; }
+  #rate { text-align:center; color:var(--dim); font-size:12px; margin-top:10px; }
+  #log { white-space:pre-wrap; font:11px ui-monospace, monospace; color:var(--dim); max-height:120px; overflow:auto; margin-top:8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>León Live</h1>
+  <span id="status">disconnected</span>
+</header>
+
+<button id="connect">Connect to OBDII</button>
+<button id="reset" class="secondary" hidden>Reset peak</button>
+
+<div class="boost">
+  <div class="label">Turbo boost</div>
+  <div><span class="val" id="boost">--</span><span class="unit">bar</span></div>
+  <div class="bar"><span class="zero"></span><div id="boostbar"></div></div>
+  <div class="peak">Peak: <span id="peak">--</span> bar</div>
+</div>
+
+<div class="grid">
+  <div class="tile"><div class="label">RPM</div><div><span class="val" id="rpm">--</span></div><div class="meter"><div id="rpmbar"></div></div></div>
+  <div class="tile"><div class="label">Load</div><div><span class="val" id="load">--</span><span class="unit">%</span></div><div class="meter"><div id="loadbar"></div></div></div>
+  <div class="tile"><div class="label">Throttle</div><div><span class="val" id="thr">--</span><span class="unit">%</span></div><div class="meter"><div id="thrbar"></div></div></div>
+  <div class="tile"><div class="label">Speed</div><div><span class="val" id="spd">--</span><span class="unit">km/h</span></div></div>
+  <div class="tile"><div class="label">Coolant</div><div><span class="val" id="cool">--</span><span class="unit">°C</span></div></div>
+  <div class="tile"><div class="label">Battery</div><div><span class="val" id="volt">--</span><span class="unit">V</span></div></div>
+</div>
+
+<div id="rate"></div>
+<div id="log"></div>
+
+<script>
+const SERVICE = 0xfff0, NOTIFY = 0xfff1, WRITE = 0xfff2;
+// bytes per PID in a mode-01 reply
+const PID_LEN = { "0C":2, "0B":1, "04":1, "11":1, "05":1, "0D":1, "33":1 };
+
+const $ = id => document.getElementById(id);
+const log = m => { const l = $("log"); l.textContent = (m + "\n" + l.textContent).slice(0, 2000); };
+const setStatus = s => $("status").textContent = s;
+
+let writeChar, rx = "", waiter = null, running = false;
+let baro = 101, peak = -9, wakeLock = null;
+
+function onNotify(e) {
+  rx += new TextDecoder().decode(e.target.value);
+  if (rx.includes(">") && waiter) { const r = rx; rx = ""; const w = waiter; waiter = null; w(r); }
+}
+
+function cmd(c, timeout = 2000) {
+  return new Promise(async resolve => {
+    rx = "";
+    const t = setTimeout(() => { waiter = null; resolve(rx); rx = ""; }, timeout);
+    waiter = r => { clearTimeout(t); resolve(r); };
+    await writeChar.writeValueWithoutResponse(new TextEncoder().encode(c + "\r"));
+  });
+}
+
+// Parse "41 0C 1A F8 0B 65" style reply into {PID: [bytes]}
+function parse(resp) {
+  const hex = resp.replace(/[^0-9A-Fa-f]/g, "").toUpperCase();
+  const out = {};
+  let i = hex.indexOf("41");
+  if (i < 0) return out;
+  i += 2;
+  while (i + 2 <= hex.length) {
+    const pid = hex.substr(i, 2), n = PID_LEN[pid];
+    if (!n) break;
+    const bytes = [];
+    for (let k = 0; k < n; k++) bytes.push(parseInt(hex.substr(i + 2 + 2 * k, 2), 16));
+    if (bytes.some(isNaN)) break;
+    out[pid] = bytes;
+    i += 2 + 2 * n;
+  }
+  return out;
+}
+
+function show(id, v, digits = 0) { $(id).textContent = v.toFixed(digits); }
+function meter(id, frac) { $(id).style.width = Math.max(0, Math.min(1, frac)) * 100 + "%"; }
+
+function apply(d) {
+  if (d["0C"]) { const rpm = (d["0C"][0] * 256 + d["0C"][1]) / 4; show("rpm", rpm); meter("rpmbar", rpm / 6500); }
+  if (d["0B"]) {
+    const b = (d["0B"][0] - baro) / 100;
+    show("boost", b, 2);
+    if (b > peak) { peak = b; show("peak", peak, 2); }
+    // bar: -0.8 .. +1.2 bar, zero at 40%
+    const bar = $("boostbar");
+    if (b >= 0) { bar.style.left = "40%"; bar.style.width = Math.min(b / 1.2, 1) * 60 + "%"; bar.style.background = b > 0.8 ? "var(--hot)" : "var(--acc)"; }
+    else { const w = Math.min(-b / 0.8, 1) * 40; bar.style.left = (40 - w) + "%"; bar.style.width = w + "%"; bar.style.background = "var(--dim)"; }
+  }
+  if (d["04"]) { const l = d["04"][0] * 100 / 255; show("load", l); meter("loadbar", l / 100); }
+  if (d["11"]) { const t = d["11"][0] * 100 / 255; show("thr", t); meter("thrbar", t / 100); }
+  if (d["05"]) show("cool", d["05"][0] - 40);
+  if (d["0D"]) show("spd", d["0D"][0]);
+}
+
+async function connect() {
+  if (!navigator.bluetooth) { alert("Web Bluetooth not supported here. Use Chrome on Android, or Bluefy on iPhone."); return; }
+  try {
+    setStatus("pick OBDII…");
+    const dev = await navigator.bluetooth.requestDevice({ filters: [{ name: "OBDII" }], optionalServices: [SERVICE] });
+    dev.addEventListener("gattserverdisconnected", () => { running = false; setStatus("disconnected"); $("connect").hidden = false; });
+    setStatus("connecting…");
+    const server = await dev.gatt.connect();
+    const svc = await server.getPrimaryService(SERVICE);
+    const n = await svc.getCharacteristic(NOTIFY);
+    writeChar = await svc.getCharacteristic(WRITE);
+    await n.startNotifications();
+    n.addEventListener("characteristicvaluechanged", onNotify);
+
+    setStatus("initialising…");
+    for (const c of ["ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATAT2", "ATSP6"]) log(c + " → " + (await cmd(c, 4000)).trim());
+    log("0100 → " + (await cmd("0100", 8000)).trim());
+    const b = parse(await cmd("01331"))["33"]; if (b) baro = b[0];
+    log("baro " + baro + " kPa");
+
+    $("connect").hidden = true; $("reset").hidden = false;
+    try { wakeLock = await navigator.wakeLock?.request("screen"); } catch {}
+    setStatus("live");
+    loop();
+  } catch (e) { setStatus("error"); log(String(e)); }
+}
+
+async function loop() {
+  running = true;
+  let n = 0, frames = 0, t0 = performance.now();
+  while (running) {
+    // Single-frame multi-PID requests; trailing "1" = return after first reply (no timeout wait)
+    apply(parse(await cmd("010C0B1", 1000)));        // RPM + manifold pressure (boost)
+    apply(parse(await cmd("0104111", 1000)));        // load + throttle
+    if (n % 10 === 0) apply(parse(await cmd("01050D1", 1000)));  // coolant + speed (slow)
+    if (n % 50 === 0) { const v = (await cmd("ATRV", 1000)).match(/[\d.]+/); if (v) $("volt").textContent = v[0]; }
+    n++; frames++;
+    const dt = performance.now() - t0;
+    if (dt > 2000) { $("rate").textContent = (frames * 1000 / dt).toFixed(1) + " updates/s"; frames = 0; t0 = performance.now(); }
+  }
+}
+
+$("connect").onclick = connect;
+$("reset").onclick = () => { peak = -9; $("peak").textContent = "--"; };
+document.addEventListener("visibilitychange", async () => {
+  if (document.visibilityState === "visible" && running) try { wakeLock = await navigator.wakeLock?.request("screen"); } catch {}
+});
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(() => {});
+</script>
+</body>
+</html>
