@@ -257,6 +257,8 @@ const predictor = (() => {
     get gain() { return (s.gainUp + s.gainDown) / 2; },
     step(dt, pedal, boost) {
       if (s.meas === null || s.meas < 200) return (s.est = s.meas || 0);
+      // no reading for a while (Bluetooth hiccup): stop guessing, settle on the last real value
+      if (performance.now() - s.measAt > 600) return (s.est += (s.meas - s.est) * Math.min(1, dt * 4));
       // pedal moved since the last reading -> the measured slope no longer applies
       if (Math.abs(pedal - s.pedalAtMeas) > 0.08) s.trust = 0;
       let m = model(s.est, pedal, boost, s.ratio);
