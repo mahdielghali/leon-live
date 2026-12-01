@@ -48,6 +48,8 @@
   .pedals button.held { filter:brightness(1.35); transform:scale(.98); }
   .check { display:flex; gap:8px; align-items:center; justify-content:center; color:var(--dim); font-size:13px; margin-top:6px; }
   #gear { text-align:center; color:var(--dim); font-size:13px; letter-spacing:1px; }
+  .msg { background:#2a1517; color:#ffd2cc; border-radius:12px; padding:12px 14px; margin:6px 0; font-size:15px; line-height:1.4; }
+  .msg.ok { background:#10271a; color:#c9f5d9; }
   #log { white-space:pre-wrap; font:11px ui-monospace, monospace; color:var(--dim); max-height:120px; overflow:auto; margin-top:8px; }
 </style>
 </head>
@@ -57,7 +59,9 @@
   <span id="status">disconnected</span>
 </header>
 
-<button id="connect">Connect to OBDII</button>
+<button id="connect">Connect to OBD adapter</button>
+<button id="connectAll" class="secondary">Adapter not in the list? Show all devices</button>
+<div id="msg" class="msg" hidden></div>
 <button id="reset" class="secondary" hidden>Reset peak</button>
 
 <div class="boost">
@@ -108,7 +112,9 @@
 <div id="log"></div>
 
 <script>
-const SERVICE = 0xfff0, NOTIFY = 0xfff1, WRITE = 0xfff2;
+// Bluetooth LE services used by common OBD adapters: cheap ELM327 clones (fff0, ffe0), vLinker / OBDLink (18f0, e781…)
+const OBD_SERVICES = [0xfff0, 0xffe0, 0x18f0, "e7810a71-73ae-499d-8c15-faa9aef0c3f2"];
+const NAME_PREFIXES = ["OBD", "obd", "Obd", "ELM", "V-LINK", "vLinker", "IOS-Vlink", "Android-Vlink", "OBDLink", "Vgate", "KONNWEI", "VEEPEAK"];
 // bytes per PID in a mode-01 reply
 const PID_LEN = { "0C":2, "0B":1, "04":1, "11":1, "05":1, "0D":1, "33":1, "49":1 };
 
@@ -116,7 +122,7 @@ const $ = id => document.getElementById(id);
 const log = m => { const l = $("log"); l.textContent = (m + "\n" + l.textContent).slice(0, 2000); };
 const setStatus = s => $("status").textContent = s;
 
-let writeChar, rx = "", waiter = null, running = false;
+let writeChar, writeNoResp = true, rx = "", waiter = null, running = false;
 let baro = 101, peak = -9, wakeLock = null;
 
 function onNotify(e) {
@@ -129,7 +135,9 @@ function cmd(c, timeout = 2000) {
     rx = "";
     const t = setTimeout(() => { waiter = null; resolve(rx); rx = ""; }, timeout);
     waiter = r => { clearTimeout(t); resolve(r); };
-    await writeChar.writeValueWithoutResponse(new TextEncoder().encode(c + "\r"));
+    const data = new TextEncoder().encode(c + "\r");
+    try { await (writeNoResp ? writeChar.writeValueWithoutResponse(data) : writeChar.writeValueWithResponse(data)); }
+    catch (e) { log("write failed: " + e); }
   });
 }
 
@@ -206,31 +214,86 @@ function render(d) {
   if (d["0D"]) show("spd", d["0D"][0]);
 }
 
-async function connect() {
-  if (!navigator.bluetooth) { alert("Web Bluetooth not supported here. Use Chrome on Android, or Bluefy on iPhone."); return; }
+function showMsg(text, ok = false) { const m = $("msg"); m.textContent = text; m.classList.toggle("ok", ok); m.hidden = !text; }
+
+// Find a pair of characteristics we can talk through: one that notifies (adapter -> phone), one we can write.
+async function findChannels(server) {
+  const services = await server.getPrimaryServices();
+  log("services: " + services.map(x => x.uuid.slice(4, 8)).join(", "));
+  for (const svc of services) {
+    let notify, write;
+    for (const ch of await svc.getCharacteristics()) {
+      if (!notify && (ch.properties.notify || ch.properties.indicate)) notify = ch;
+      if (!write && (ch.properties.writeWithoutResponse || ch.properties.write)) write = ch;
+    }
+    if (notify && write) { log("using " + svc.uuid.slice(4, 8) + ": notify " + notify.uuid.slice(4, 8) + ", write " + write.uuid.slice(4, 8)); return { notify, write }; }
+  }
+  throw Object.assign(new Error("no usable channels"), { name: "NoChannels" });
+}
+
+function explain(e) {
+  const m = String(e && e.message || e);
+  if (e.name === "NotFoundError" && /cancel/i.test(m))
+    return "No adapter chosen. If you didn't see it in the list, tap \"Show all devices\" and look for OBDII (or a similar name).";
+  if (e.name === "NotFoundError")
+    return "No adapter found. Check: ignition on, adapter light on, phone Bluetooth ON and Location ON, and close Car Scanner or any other OBD app.";
+  if (e.name === "SecurityError" || e.name === "NotAllowedError")
+    return "Chrome isn't allowed to use Bluetooth. Android Settings → Apps → Chrome → Permissions → Nearby devices → Allow. Also turn Location on.";
+  if (e.name === "NetworkError")
+    return "Found the adapter but couldn't connect. Another app or device is probably connected to it (Car Scanner, the laptop). Close those, unplug and replug the adapter, then try again.";
+  if (e.name === "NoChannels")
+    return "Connected, but this adapter uses a layout the app doesn't know yet. Send me the log at the bottom of the page.";
+  if (e.name === "NoAnswer")
+    return "Connected to the adapter, but it isn't answering. Unplug and replug it, then try again.";
+  return "Couldn't connect: " + m;
+}
+
+async function connect(showAll) {
+  showMsg("");
+  if (!navigator.bluetooth) {
+    showMsg("This browser has no Bluetooth access. Use Chrome on Android, or the Bluefy browser on iPhone.");
+    return;
+  }
   try {
-    setStatus("pick OBDII…");
-    const dev = await navigator.bluetooth.requestDevice({ filters: [{ name: "OBDII" }], optionalServices: [SERVICE] });
-    dev.addEventListener("gattserverdisconnected", () => { running = false; live.rpm = 0; engine.update(live); setStatus("disconnected"); $("connect").hidden = false; });
+    if (navigator.bluetooth.getAvailability && !(await navigator.bluetooth.getAvailability())) {
+      showMsg("Bluetooth looks switched off. Turn on Bluetooth (and Location) on the phone, then try again.");
+      return;
+    }
+    setStatus("choose adapter…");
+    const dev = await navigator.bluetooth.requestDevice(showAll
+      ? { acceptAllDevices: true, optionalServices: OBD_SERVICES }
+      : { filters: [...NAME_PREFIXES.map(namePrefix => ({ namePrefix })), ...OBD_SERVICES.map(x => ({ services: [x] }))],
+          optionalServices: OBD_SERVICES });
+    log("picked: " + (dev.name || "(no name)"));
+    dev.addEventListener("gattserverdisconnected", () => {
+      running = false; live.rpm = 0; engine.update(live); setStatus("disconnected");
+      $("connect").hidden = false; $("connectAll").hidden = false;
+    });
     setStatus("connecting…");
     const server = await dev.gatt.connect();
-    const svc = await server.getPrimaryService(SERVICE);
-    const n = await svc.getCharacteristic(NOTIFY);
-    writeChar = await svc.getCharacteristic(WRITE);
-    await n.startNotifications();
-    n.addEventListener("characteristicvaluechanged", onNotify);
+    const { notify, write } = await findChannels(server);
+    writeChar = write; writeNoResp = !!write.properties.writeWithoutResponse;
+    await notify.startNotifications();
+    notify.addEventListener("characteristicvaluechanged", onNotify);
 
     setStatus("initialising…");
-    for (const c of ["ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATAT2", "ATSP6"]) log(c + " → " + (await cmd(c, 4000)).trim());
-    log("0100 → " + (await cmd("0100", 8000)).trim());
+    const hello = (await cmd("ATZ", 4000)).trim();
+    log("ATZ → " + hello);
+    if (!hello) throw Object.assign(new Error("no answer"), { name: "NoAnswer" });
+    for (const c of ["ATE0", "ATL0", "ATS0", "ATH0", "ATAT2", "ATSP6"]) log(c + " → " + (await cmd(c, 4000)).trim());
+    const first = (await cmd("0100", 8000)).trim();
+    log("0100 → " + first);
+    if (!/41\s*00/.test(first.replace(/\s/g, " ")) && !/4100/.test(first.replace(/\s/g, "")))
+      showMsg("Adapter connected, but the car isn't answering. Is the ignition on? (" + (first || "no reply") + ")");
+    else showMsg("Connected to " + (dev.name || "adapter") + ". Car is answering.", true);
     const b = parse(await cmd("01331"))["33"]; if (b) baro = b[0];
     log("baro " + baro + " kPa");
 
-    $("connect").hidden = true; $("reset").hidden = false;
+    $("connect").hidden = true; $("connectAll").hidden = true; $("reset").hidden = false;
     try { wakeLock = await navigator.wakeLock?.request("screen"); } catch {}
     setStatus("live");
     loop();
-  } catch (e) { setStatus("error"); log(String(e)); }
+  } catch (e) { setStatus("not connected"); showMsg(explain(e)); log(e.name + ": " + e.message); }
 }
 
 async function loop() {
@@ -603,7 +666,8 @@ $("demoBtn").onclick = toggleDemo;
 $("profile").onchange = e => engine.setProfile(e.target.value);
 $("vol").oninput = e => engine.setVolume(e.target.value / 100);
 
-$("connect").onclick = connect;
+$("connect").onclick = () => connect(false);
+$("connectAll").onclick = () => connect(true);
 $("reset").onclick = () => { peak = -9; $("peak").textContent = "--"; };
 document.addEventListener("visibilitychange", async () => {
   if (document.visibilityState === "visible" && running) try { wakeLock = await navigator.wakeLock?.request("screen"); } catch {}
