@@ -35,6 +35,12 @@
   .meter { height:6px; border-radius:3px; background:#222a33; margin-top:6px; overflow:hidden; }
   .meter > div { height:100%; width:0; background:var(--acc); transition:width .08s; }
   #rate { text-align:center; color:var(--dim); font-size:12px; margin-top:10px; }
+  .sound { background:var(--card); border-radius:16px; padding:14px; margin:8px 0; display:grid; gap:10px; }
+  .sound .row { display:flex; gap:8px; align-items:center; }
+  .sound .row > * { flex:1; margin:0; }
+  .sound label { color:var(--dim); font-size:12px; text-transform:uppercase; letter-spacing:1px; flex:0 0 auto; }
+  .sound select, .sound input[type=range] { width:100%; background:#222a33; color:var(--fg); border:0; border-radius:10px; padding:10px; font-size:15px; }
+  button.on { background:var(--hot); color:#2a0300; }
   #log { white-space:pre-wrap; font:11px ui-monospace, monospace; color:var(--dim); max-height:120px; overflow:auto; margin-top:8px; }
 </style>
 </head>
@@ -61,6 +67,26 @@
   <div class="tile"><div class="label">Speed</div><div><span class="val" id="spd">--</span><span class="unit">km/h</span></div></div>
   <div class="tile"><div class="label">Coolant</div><div><span class="val" id="cool">--</span><span class="unit">°C</span></div></div>
   <div class="tile"><div class="label">Battery</div><div><span class="val" id="volt">--</span><span class="unit">V</span></div></div>
+</div>
+
+<div class="sound">
+  <div class="row">
+    <button id="soundBtn" class="secondary">🔊 Engine sound: off</button>
+    <button id="demoBtn" class="secondary">Demo</button>
+  </div>
+  <div class="row">
+    <label for="profile">Engine</label>
+    <select id="profile">
+      <option value="i4">León 4-cyl turbo</option>
+      <option value="v8">V8 muscle</option>
+      <option value="f6">Flat-6</option>
+      <option value="rally">Rally 5-cyl</option>
+    </select>
+  </div>
+  <div class="row">
+    <label for="vol">Volume</label>
+    <input id="vol" type="range" min="0" max="100" value="60">
+  </div>
 </div>
 
 <div id="rate"></div>
@@ -114,7 +140,18 @@ function parse(resp) {
 function show(id, v, digits = 0) { $(id).textContent = v.toFixed(digits); }
 function meter(id, frac) { $(id).style.width = Math.max(0, Math.min(1, frac)) * 100 + "%"; }
 
+const live = { rpm: 0, load: 0, boost: -0.7, thr: 0 };
+
 function apply(d) {
+  if (d["0C"]) live.rpm = (d["0C"][0] * 256 + d["0C"][1]) / 4;
+  if (d["0B"]) live.boost = (d["0B"][0] - baro) / 100;
+  if (d["04"]) live.load = d["04"][0] * 100 / 255;
+  if (d["11"]) live.thr = d["11"][0] * 100 / 255;
+  render(d);
+  engine.update(live);
+}
+
+function render(d) {
   if (d["0C"]) { const rpm = (d["0C"][0] * 256 + d["0C"][1]) / 4; show("rpm", rpm); meter("rpmbar", rpm / 6500); }
   if (d["0B"]) {
     const b = (d["0B"][0] - baro) / 100;
@@ -136,7 +173,7 @@ async function connect() {
   try {
     setStatus("pick OBDII…");
     const dev = await navigator.bluetooth.requestDevice({ filters: [{ name: "OBDII" }], optionalServices: [SERVICE] });
-    dev.addEventListener("gattserverdisconnected", () => { running = false; setStatus("disconnected"); $("connect").hidden = false; });
+    dev.addEventListener("gattserverdisconnected", () => { running = false; live.rpm = 0; engine.update(live); setStatus("disconnected"); $("connect").hidden = false; });
     setStatus("connecting…");
     const server = await dev.gatt.connect();
     const svc = await server.getPrimaryService(SERVICE);
@@ -172,6 +209,157 @@ async function loop() {
     if (dt > 2000) { $("rate").textContent = (frames * 1000 / dt).toFixed(1) + " updates/s"; frames = 0; t0 = performance.now(); }
   }
 }
+
+// ---------- Engine sound synthesizer (Web Audio) ----------
+// Firing frequency of a 4-stroke engine = rpm/60 * cylinders/2.
+const PROFILES = {
+  i4:    { cyl: 4, lump: 0.05, drive: 2.0, cutoffMul: 5, turbo: 1.0, pops: 1.0, sub: 0.25 },
+  v8:    { cyl: 8, lump: 0.55, drive: 3.5, cutoffMul: 3, turbo: 0.0, pops: 1.0, sub: 0.60 },
+  f6:    { cyl: 6, lump: 0.20, drive: 2.6, cutoffMul: 6, turbo: 0.6, pops: 0.6, sub: 0.35 },
+  rally: { cyl: 5, lump: 0.30, drive: 3.0, cutoffMul: 5, turbo: 1.4, pops: 2.0, sub: 0.40 },
+};
+
+const engine = (() => {
+  let ctx, n = {}, on = false, prof = PROFILES.i4, vol = 0.6;
+  let last = { rpm: 0, t: 0, thr: 0 }, slope = 0;
+
+  const curve = k => { const c = new Float32Array(1024); for (let i = 0; i < 1024; i++) c[i] = Math.tanh(k * (i / 512 - 1)); return c; };
+  function noiseBuf() {
+    const b = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate), d = b.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    return b;
+  }
+  function build() {
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    n.master = ctx.createGain(); n.master.gain.value = 0;
+    const comp = ctx.createDynamicsCompressor();
+    n.master.connect(comp); comp.connect(ctx.destination);
+
+    // engine core: firing order fundamental + harmonic + sub rumble
+    n.o1 = ctx.createOscillator(); n.o1.type = "sawtooth";
+    n.o2 = ctx.createOscillator(); n.o2.type = "square";
+    n.o3 = ctx.createOscillator(); n.o3.type = "triangle";
+    n.g1 = ctx.createGain(); n.g1.gain.value = 0.5;
+    n.g2 = ctx.createGain(); n.g2.gain.value = 0.18;
+    n.g3 = ctx.createGain(); n.g3.gain.value = 0.3;
+    n.o1.connect(n.g1); n.o2.connect(n.g2); n.o3.connect(n.g3);
+    // "lumpy" burble via amplitude modulation
+    n.am = ctx.createGain(); n.am.gain.value = 1;
+    n.lfo = ctx.createOscillator(); n.lfoDepth = ctx.createGain(); n.lfoDepth.gain.value = 0;
+    n.lfo.connect(n.lfoDepth); n.lfoDepth.connect(n.am.gain);
+    [n.g1, n.g2, n.g3].forEach(g => g.connect(n.am));
+    // growl: drive into a soft clipper, then a load-dependent low-pass
+    n.pre = ctx.createGain();
+    n.shaper = ctx.createWaveShaper(); n.shaper.curve = curve(1); n.shaper.oversample = "2x";
+    n.lp = ctx.createBiquadFilter(); n.lp.type = "lowpass"; n.lp.Q.value = 2;
+    n.eng = ctx.createGain(); n.eng.gain.value = 0;
+    n.am.connect(n.pre); n.pre.connect(n.shaper); n.shaper.connect(n.lp); n.lp.connect(n.eng); n.eng.connect(n.master);
+
+    // turbo: band-passed rushing air + faint whistle, both follow boost
+    n.noiseBuf = noiseBuf();
+    n.noise = ctx.createBufferSource(); n.noise.buffer = n.noiseBuf; n.noise.loop = true;
+    n.bp = ctx.createBiquadFilter(); n.bp.type = "bandpass"; n.bp.Q.value = 1.2;
+    n.turbo = ctx.createGain(); n.turbo.gain.value = 0;
+    n.noise.connect(n.bp); n.bp.connect(n.turbo); n.turbo.connect(n.master);
+    n.whistle = ctx.createOscillator(); n.whistle.type = "sine";
+    n.wg = ctx.createGain(); n.wg.gain.value = 0;
+    n.whistle.connect(n.wg); n.wg.connect(n.master);
+
+    n.popOut = ctx.createGain(); n.popOut.gain.value = 0.9; n.popOut.connect(n.master);
+    [n.o1, n.o2, n.o3, n.lfo, n.noise, n.whistle].forEach(o => o.start());
+  }
+
+  // exhaust pop: very short, low-passed noise burst
+  function pop(at) {
+    const s = ctx.createBufferSource(); s.buffer = n.noiseBuf;
+    const f = ctx.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = 900 + Math.random() * 1500;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0, at);
+    g.gain.linearRampToValueAtTime(0.8 + Math.random() * 0.6, at + 0.004);
+    g.gain.exponentialRampToValueAtTime(0.001, at + 0.05 + Math.random() * 0.06);
+    s.connect(f); f.connect(g); g.connect(n.popOut);
+    s.start(at, Math.random() * 1.5, 0.15);
+  }
+
+  function update(v) {
+    if (!on) return;
+    const now = ctx.currentTime, tc = 0.09, t = performance.now() / 1000;
+    // OBD only gives a few samples per second: estimate where RPM is heading to hide the gaps
+    if (last.t) { const dt = t - last.t; if (dt > 0 && dt < 1) slope = 0.6 * slope + 0.4 * (v.rpm - last.rpm) / dt; }
+    if (prof.pops && last.thr > 35 && v.thr < 15 && v.rpm > 2500) {
+      const count = Math.round((2 + Math.random() * 4) * prof.pops);
+      for (let i = 0; i < count; i++) pop(now + 0.05 + i * (0.05 + Math.random() * 0.09));
+    }
+    last = { rpm: v.rpm, t, thr: v.thr };
+
+    const rpm = v.rpm < 200 ? 0 : Math.max(600, Math.min(7000, v.rpm + slope * 0.12));
+    const f = Math.max(1, rpm / 60 * prof.cyl / 2);
+    const load = Math.max(0, Math.min(100, v.load)) / 100;
+    n.o1.frequency.setTargetAtTime(f, now, tc);
+    n.o2.frequency.setTargetAtTime(f * 2, now, tc);
+    n.o3.frequency.setTargetAtTime(f / 2, now, tc);
+    n.g3.gain.setTargetAtTime(prof.sub, now, tc);
+    n.lfo.frequency.setTargetAtTime(Math.max(0.5, f / 4), now, tc);
+    n.lfoDepth.gain.setTargetAtTime(prof.lump * (1 - load * 0.5), now, 0.2);
+    n.pre.gain.setTargetAtTime(1 + load * prof.drive, now, tc);
+    n.lp.frequency.setTargetAtTime(Math.min(8000, 250 + f * prof.cutoffMul + load * 1800), now, tc);
+    n.eng.gain.setTargetAtTime(rpm ? 0.18 + 0.5 * load + 0.15 * v.thr / 100 : 0, now, 0.15);
+
+    const b = Math.max(0, v.boost) * prof.turbo;
+    n.turbo.gain.setTargetAtTime(Math.min(0.35, b * 0.22) + (rpm ? 0.02 * load : 0), now, 0.15);
+    n.bp.frequency.setTargetAtTime(1200 + b * 2500, now, 0.2);
+    n.whistle.frequency.setTargetAtTime(2500 + b * 3500, now, 0.25);
+    n.wg.gain.setTargetAtTime(Math.min(0.05, b * 0.03), now, 0.25);
+  }
+
+  return {
+    async toggle() {
+      if (!ctx) build();
+      on = !on;
+      if (on) { await ctx.resume(); n.master.gain.setTargetAtTime(vol, ctx.currentTime, 0.1); update(live); }
+      else n.master.gain.setTargetAtTime(0, ctx.currentTime, 0.05);
+      return on;
+    },
+    setProfile(k) { prof = PROFILES[k] || PROFILES.i4; update(live); },
+    setVolume(x) { vol = x; if (ctx && on) n.master.gain.setTargetAtTime(vol, ctx.currentTime, 0.05); },
+    update,
+  };
+})();
+
+// ---------- Demo: a simulated launch so you can try it without the car ----------
+let demoTimer = null;
+function toggleDemo() {
+  if (demoTimer) {
+    clearInterval(demoTimer); demoTimer = null;
+    $("demoBtn").textContent = "Demo"; setStatus(running ? "live" : "disconnected");
+    return;
+  }
+  $("demoBtn").textContent = "Stop demo"; setStatus("demo");
+  const t0 = performance.now();
+  demoTimer = setInterval(() => {
+    if (running) return; // real car data wins
+    const t = ((performance.now() - t0) / 1000) % 14;
+    let rpm, thr, load, boost;
+    if (t < 3)        { rpm = 780 + Math.sin(t * 9) * 15; thr = 0; load = 22; boost = -0.68; }      // idle
+    else if (t < 4)   { const k = t - 3; rpm = 780 + k * 900; thr = 20 + 60 * k; load = 20 + 60 * k; boost = -0.6 + 0.5 * k; } // tip-in, turbo spooling
+    else if (t < 8)   { const k = (t - 4) / 4; rpm = 1700 + k * 4300; thr = 95; load = 96; boost = Math.min(1.25, -0.1 + k * 4); } // full pull
+    else if (t < 8.6) { rpm = 6000 - (t - 8) * 1500; thr = 5; load = 0; boost = 0.2; }            // lift off: pops
+    else if (t < 10)  { rpm = 5100 - (t - 8.6) * 2300; thr = 0; load = 0; boost = -0.75; }        // coasting, fuel cut
+    else              { rpm = Math.max(780, 1880 - (t - 10) * 500); thr = 0; load = 20; boost = -0.7; } // back to idle
+    const raw = Math.round(rpm * 4);
+    apply({ "0C": [raw >> 8, raw & 255], "0B": [Math.max(0, Math.round(baro + boost * 100))],
+            "04": [Math.round(load * 2.55)], "11": [Math.round(thr * 2.55)] });
+  }, 1000 / 30);
+}
+
+$("soundBtn").onclick = async () => {
+  const on = await engine.toggle();
+  $("soundBtn").textContent = on ? "🔊 Engine sound: on" : "🔊 Engine sound: off";
+  $("soundBtn").classList.toggle("on", on);
+};
+$("demoBtn").onclick = toggleDemo;
+$("profile").onchange = e => engine.setProfile(e.target.value);
+$("vol").oninput = e => engine.setVolume(e.target.value / 100);
 
 $("connect").onclick = connect;
 $("reset").onclick = () => { peak = -9; $("peak").textContent = "--"; };
