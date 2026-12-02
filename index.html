@@ -311,22 +311,36 @@ async function connect(showAll) {
 // Cheap adapters and ECUs differ: some answer several PIDs in one request, some only one at a time,
 // some choke on the trailing "1". Find out once at connect what this car + adapter accept.
 let plan = { fast: ["010C"], slow: ["010B", "0104", "0111"], misc: ["0105", "010D"] };
+const stats = {};   // per request: average time in ms
+async function timed(c, timeout = 1000) {
+  const t = performance.now(), r = await cmd(c, timeout), ms = performance.now() - t;
+  const st = stats[c] || (stats[c] = { ms, n: 0 });
+  st.ms = st.ms * 0.8 + ms * 0.2; st.n++;
+  return { r, ms };
+}
 async function tryCmd(c, pids) {
-  const r = await cmd(c, 1500), d = parse(r);
-  log(c + " → " + (r.replace(/[\r>]+/g, " ").trim() || "(nothing)"));
-  return pids.filter(p => d[p]);
+  const { r, ms } = await timed(c, 1500), d = parse(r);
+  log(c + " → " + (r.replace(/[\r>]+/g, " ").trim() || "(nothing)") + "  [" + ms.toFixed(0) + " ms]");
+  return { ok: pids.filter(p => d[p]), ms };
+}
+// fastest variant that returns every PID: with/without the trailing "1"
+async function best(req, pids) {
+  let pick = null;
+  for (const c of [req + "1", req]) {
+    const t = await tryCmd(c, pids);
+    if (t.ok.length === pids.length && (!pick || t.ms < pick.ms)) pick = { c, ms: t.ms };
+  }
+  return pick;
 }
 async function buildGroup(pids) {
-  const req = "01" + pids.join("");
-  for (const c of [req + "1", req]) if ((await tryCmd(c, pids)).length === pids.length) return { cmds: [c], ok: pids };
-  // one PID at a time
-  const cmds = [], ok = [];
+  const all = await best("01" + pids.join(""), pids);
+  if (all) return { cmds: [all.c], ok: pids, ms: all.ms };
+  const cmds = [], ok = []; let ms = 0;
   for (const p of pids) {
-    if ((await tryCmd("01" + p + "1", [p])).length) { cmds.push("01" + p + "1"); ok.push(p); }
-    else if ((await tryCmd("01" + p, [p])).length) { cmds.push("01" + p); ok.push(p); }
-    else log("PID " + p + " not supported by this car");
+    const one = await best("01" + p, [p]);
+    if (one) { cmds.push(one.c); ok.push(p); ms += one.ms; } else log("PID " + p + " not supported by this car");
   }
-  return { cmds, ok };
+  return { cmds, ok, ms };
 }
 async function probe() {
   setStatus("checking what the car supports…");
@@ -334,24 +348,29 @@ async function probe() {
   const slow = await buildGroup(["0B", "04", "11"]);
   const misc = await buildGroup(["05", "0D"]);
   plan = { fast: fast.cmds, slow: slow.cmds, misc: misc.cmds };
-  log("plan: " + [...plan.fast, ...plan.slow, ...plan.misc].join(" "));
+  log("plan: " + [...plan.fast, ...plan.slow, ...plan.misc].join(" ") + " | one RPM read ≈ " + fast.ms.toFixed(0) + " ms");
   const missing = ["0C", "0B", "04"].filter(p => ![...fast.ok, ...slow.ok].includes(p));
   if (missing.length) showMsg("Connected, but the car didn't return: " + missing.map(p => ({ "0C": "RPM", "0B": "boost", "04": "load" })[p]).join(", ") + ". Send me the log below.");
 }
 
 async function loop() {
   running = true;
-  let n = 0, ks = 0, km = 0, frames = 0, t0 = performance.now();
+  let n = 0, ks = 0, km = 0, frames = 0, rpmReads = 0, t0 = performance.now();
   while (running) {
     // RPM + pedal every round (they drive the sound); one of the slower values in between
-    for (const c of plan.fast) apply(parse(await cmd(c, 1000)));
+    for (const c of plan.fast) { const d = parse((await timed(c)).r); if (d["0C"]) rpmReads++; apply(d); }
     // boost/load/throttle 3 rounds out of 4, coolant/speed the 4th
     const list = (n % 4 === 3 && plan.misc.length) || !plan.slow.length ? plan.misc : plan.slow;
-    if (list.length) apply(parse(await cmd(list === plan.slow ? list[ks++ % list.length] : list[km++ % list.length], 1000)));
+    if (list.length) apply(parse((await timed(list === plan.slow ? list[ks++ % list.length] : list[km++ % list.length])).r));
     if (n % 50 === 0) { const v = (await cmd("ATRV", 1000)).match(/[\d.]+/); if (v) $("volt").textContent = v[0]; }
     n++; frames++;
     const dt = performance.now() - t0;
-    if (dt > 2000) { $("rate").textContent = (frames * 1000 / dt).toFixed(1) + " updates/s"; frames = 0; t0 = performance.now(); }
+    if (dt > 2000) {
+      const slowest = Object.entries(stats).sort((x, y) => y[1].ms - x[1].ms)[0];
+      $("rate").textContent = (rpmReads * 1000 / dt).toFixed(1) + " RPM/s · " + (frames * 1000 / dt).toFixed(1) + " rounds/s"
+        + (slowest ? " · slowest " + slowest[0] + " " + slowest[1].ms.toFixed(0) + " ms" : "");
+      frames = 0; rpmReads = 0; t0 = performance.now();
+    }
   }
 }
 
