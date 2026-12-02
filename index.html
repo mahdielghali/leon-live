@@ -725,7 +725,9 @@ const engine = (() => {
     // if boost isn't known, guess it from load (turbo builds boost above ~60% load)
     const boostGuess = Math.max(recentBoost, (Math.max(...hist.map(h => h.load)) - 60) / 60);
     // lift = pedal falls clearly (a gear change does this even if you don't lift all the way)
-    if (recentPedal > 25 && v.pedal < 12 && recentPedal - v.pedal > 18 && tm - lastLift > 500) {
+    // fire on the FIRST sample where the foot is clearly coming off (dropped to under half), not when it
+    // reaches zero: that is one OBD sample earlier, which hides part of the Bluetooth speaker delay
+    if (recentPedal > 25 && v.pedal < recentPedal * 0.5 && recentPedal - v.pedal > 15 && tm - lastLift > 500) {
       lastLift = tm;
       const b = Math.max(boostGuess, spool);
       if (layers.turbo && b > 0.12) {
