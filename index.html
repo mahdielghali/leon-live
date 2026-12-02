@@ -103,6 +103,13 @@
     </select>
   </div>
   <div class="row">
+    <label for="mode">Sound</label>
+    <select id="mode">
+      <option value="full">Engine + turbo</option>
+      <option value="turbo">Turbo only (whistle, air, blow-off)</option>
+    </select>
+  </div>
+  <div class="row">
     <label for="vol">Volume</label>
     <input id="vol" type="range" min="0" max="100" value="60">
   </div>
@@ -521,7 +528,7 @@ registerProcessor("engine-proc", EngineProc);
 
 const engine = (() => {
   let ctx, n = {}, on = false, prof = PROFILES.i4, vol = 0.6;
-  let last = { pedal: 0, boost: -0.7 }, ticker = null, lastTick = 0, hist = [], lastLift = 0;
+  let last = { pedal: 0, boost: -0.7 }, ticker = null, lastTick = 0, hist = [], lastLift = 0, turboOnly = false;
 
   function noiseBuf() {
     const b = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate), d = b.getChannelData(0);
@@ -541,7 +548,7 @@ const engine = (() => {
 
     n.eng = new AudioWorkletNode(ctx, "engine-proc", { numberOfOutputs: 1, outputChannelCount: [1] });
     n.eng.port.postMessage(prof);
-    n.engGain = ctx.createGain(); n.engGain.gain.value = 0.9;
+    n.engGain = ctx.createGain(); n.engGain.gain.value = turboOnly ? 0 : 0.9;
     n.eng.connect(n.engGain); n.engGain.connect(n.master);
 
     n.noiseBuf = noiseBuf();
@@ -617,8 +624,8 @@ const engine = (() => {
     const boostGuess = Math.max(recentBoost, (Math.max(...hist.map(h => h.load)) - 60) / 60);
     if (recentPedal > 30 && v.pedal < 10 && recentPedal - v.pedal > 25 && tm - lastLift > 700) {
       lastLift = tm;
-      if (prof.bov && boostGuess > 0.15) blowOff(now + 0.02, boostGuess);
-      if (prof.pops && v.rpm > 2800) {
+      if ((prof.bov || turboOnly) && boostGuess > 0.15) blowOff(now + 0.02, boostGuess);
+      if (prof.pops && !turboOnly && v.rpm > 2800) {
         const count = Math.round((2 + Math.random() * 4) * prof.pops);
         let t = now + 0.12;
         for (let i = 0; i < count; i++) { t += 0.04 + Math.random() * 0.16; pop(t, prof.pops > 1 ? 1 : 0.8); }
@@ -626,11 +633,13 @@ const engine = (() => {
     }
     last = { pedal: v.pedal, boost: v.boost };
 
-    const b = Math.max(0, v.boost) * prof.turbo, t = v.pedal / 100;
-    n.air.gain.setTargetAtTime(v.rpm > 200 ? 0.015 + 0.05 * t + Math.min(0.22, b * 0.16) : 0, now, 0.12);
+    // turbo only: engine muted, turbo louder and always present (even on profiles without a turbo)
+    const tk = turboOnly ? Math.max(1.2, prof.turbo) : prof.turbo, lift = turboOnly ? 2.2 : 1;
+    const b = Math.max(0, v.boost) * tk, t = v.pedal / 100;
+    n.air.gain.setTargetAtTime(v.rpm > 200 ? (0.015 + 0.05 * t + Math.min(0.22, b * 0.16)) * lift : 0, now, 0.12);
     n.bp.frequency.setTargetAtTime(900 + v.rpm * 0.25 + b * 2200, now, 0.2);
     n.whistle.frequency.setTargetAtTime(2600 + b * 3600, now, 0.3);
-    n.wg.gain.setTargetAtTime(Math.min(0.035, b * 0.025), now, 0.3);
+    n.wg.gain.setTargetAtTime(Math.min(0.035, b * 0.025) * lift, now, 0.3);
   }
 
   return {
@@ -644,6 +653,11 @@ const engine = (() => {
       return on;
     },
     setProfile(k) { prof = PROFILES[k] || PROFILES.i4; n.eng?.port.postMessage(prof); update(live); },
+    setTurboOnly(x) {
+      turboOnly = x;
+      if (n.engGain) n.engGain.gain.setTargetAtTime(x ? 0 : 0.9, ctx.currentTime, 0.08);
+      update(live);
+    },
     setVolume(x) { vol = x; if (ctx && on) n.master.gain.setTargetAtTime(vol, ctx.currentTime, 0.05); },
     update,
   };
@@ -738,6 +752,7 @@ $("soundBtn").onclick = async () => {
 };
 $("demoBtn").onclick = toggleDemo;
 $("profile").onchange = e => engine.setProfile(e.target.value);
+$("mode").onchange = e => engine.setTurboOnly(e.target.value === "turbo");
 $("vol").oninput = e => engine.setVolume(e.target.value / 100);
 
 $("connect").onclick = () => connect(false);
