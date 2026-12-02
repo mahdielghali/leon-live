@@ -521,7 +521,7 @@ registerProcessor("engine-proc", EngineProc);
 
 const engine = (() => {
   let ctx, n = {}, on = false, prof = PROFILES.i4, vol = 0.6;
-  let last = { pedal: 0, boost: -0.7 }, ticker = null, lastTick = 0;
+  let last = { pedal: 0, boost: -0.7 }, ticker = null, lastTick = 0, hist = [], lastLift = 0;
 
   function noiseBuf() {
     const b = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate), d = b.getChannelData(0);
@@ -577,7 +577,7 @@ const engine = (() => {
     const s = ctx.createBufferSource(); s.buffer = n.noiseBuf;
     const f = ctx.createBiquadFilter(); f.type = "bandpass"; f.Q.value = 1.4;
     f.frequency.setValueAtTime(4200, at); f.frequency.exponentialRampToValueAtTime(1600, at + 0.4);
-    const g = ctx.createGain(), peak = Math.min(0.5, 0.15 + boost * 0.3);
+    const g = ctx.createGain(), peak = Math.min(0.6, 0.25 + boost * 0.35);
     g.gain.setValueAtTime(0.0001, at);
     g.gain.exponentialRampToValueAtTime(peak, at + 0.015);
     g.gain.exponentialRampToValueAtTime(0.0001, at + 0.45);
@@ -605,8 +605,19 @@ const engine = (() => {
     const now = ctx.currentTime;
 
     // lift-off events (pedal snaps shut)
-    if (last.pedal > 35 && v.pedal < 12) {
-      if (prof.bov && last.boost > 0.3) blowOff(now + 0.02, last.boost);
+    // Lift-off (a gear change or letting go): the pedal falls a lot within a short time.
+    // Real OBD samples are 0.1-0.3 s apart and boost is read even less often, so look at the
+    // highest pedal and boost of the last moments instead of only the previous sample.
+    const tm = performance.now();
+    hist.push({ t: tm, pedal: v.pedal, boost: v.boost, load: v.load });
+    while (hist.length && tm - hist[0].t > 1200) hist.shift();
+    const recentPedal = Math.max(...hist.filter(h => tm - h.t < 600).map(h => h.pedal));
+    const recentBoost = Math.max(...hist.map(h => h.boost));
+    // if boost isn't known, guess it from load (turbo builds boost above ~60% load)
+    const boostGuess = Math.max(recentBoost, (Math.max(...hist.map(h => h.load)) - 60) / 60);
+    if (recentPedal > 30 && v.pedal < 10 && recentPedal - v.pedal > 25 && tm - lastLift > 700) {
+      lastLift = tm;
+      if (prof.bov && boostGuess > 0.15) blowOff(now + 0.02, boostGuess);
       if (prof.pops && v.rpm > 2800) {
         const count = Math.round((2 + Math.random() * 4) * prof.pops);
         let t = now + 0.12;
